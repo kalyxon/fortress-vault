@@ -9,6 +9,7 @@ import androidx.work.ExistingWorkPolicy
 import androidx.work.Data
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
+import com.fortress.vault.core.AppTimeLimitManager
 import com.fortress.vault.core.PackageFreezer
 import com.fortress.vault.core.SentinelController
 import com.fortress.vault.core.VaultManager
@@ -35,6 +36,20 @@ class PackageChangeReceiver : BroadcastReceiver() {
         }
 
         val packageName = intent.data?.schemeSpecificPart ?: return
+        val isTrackedApp = AppTimeLimitManager.limits(context)
+            .any { it.packageName == packageName }
+        val isTrackedPackageChange = when (intent.action) {
+            Intent.ACTION_PACKAGE_ADDED, Intent.ACTION_PACKAGE_REPLACED,
+            Intent.ACTION_PACKAGE_FULLY_REMOVED -> true
+            Intent.ACTION_PACKAGE_REMOVED -> !intent.getBooleanExtra(Intent.EXTRA_REPLACING, false)
+            else -> false
+        }
+        if (isTrackedApp && isTrackedPackageChange) {
+            AppTimeLimitManager.enforce(context)
+            if (AppTimeLimitManager.hasActiveWork(context)) {
+                SentinelController.start(context)
+            }
+        }
         if (intent.action == Intent.ACTION_PACKAGE_ADDED || intent.action == Intent.ACTION_PACKAGE_REPLACED) {
             if (packageName == "com.android.chrome" || WebProtectionManager.isWebFilteringActive(context)) {
                 WebProtectionManager.apply(context, force = true)

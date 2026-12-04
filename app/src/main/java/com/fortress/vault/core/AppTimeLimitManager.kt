@@ -9,6 +9,7 @@ import android.os.Process
 import android.util.Log
 import com.fortress.vault.FortressAdminReceiver
 import org.json.JSONObject
+import java.time.LocalDate
 import java.util.Calendar
 
 data class DailyAppLimit(val packageName: String, val limitMinutes: Int)
@@ -20,14 +21,19 @@ object AppTimeLimitManager {
     private const val KEY_ENFORCEMENT_ERROR = "enforcement_error"
     private const val MIN_LIMIT_MINUTES = 1
     private const val MAX_LIMIT_MINUTES = 24 * 60
+    private const val UNTRACKED_SUSPENSION_CHECK_INTERVAL_MS = 30_000L
     private val lock = Any()
     @Volatile private var cachedState: State? = null
     @Volatile private var lastEnforcementWarningAt = 0L
+    @Volatile private var lastUntrackedSuspensionCheckAt = 0L
 
     private data class State(
         val enabled: Boolean,
         val limits: Map<String, Int>,
-        val suspendedPackages: Set<String>
+        val suspendedPackages: Set<String>,
+        val usageDay: String? = null,
+        val usageOffsetsMillis: Map<String, Long> = emptyMap(),
+        val lastUsageMillis: Map<String, Long> = emptyMap()
     )
 
     fun isEnabled(context: Context): Boolean = readState(context).enabled
@@ -66,8 +72,39 @@ object AppTimeLimitManager {
         }.timeInMillis
         val usage = context.getSystemService(UsageStatsManager::class.java)
             .queryAndAggregateUsageStats(start, System.currentTimeMillis())
-        return packageNames.associateWith { packageName ->
+        val rawUsage = packageNames.associateWith { packageName ->
             usage[packageName]?.totalTimeInForeground ?: 0L
+        }
+        val currentState = readState(context)
+        return synchronized(lock) {
+            val state = cachedState ?: currentState
+            val today = LocalDate.now().toString()
+            val sameDay = state.usageDay == today
+            val offsets = (if (sameDay) state.usageOffsetsMillis else emptyMap()).toMutableMap()
+            val lastUsage = (if (sameDay) state.lastUsageMillis else emptyMap()).toMutableMap()
+            val trackedUsage = rawUsage.mapValues { (packageName, rawMillis) ->
+                val previousRawMillis = lastUsage[packageName] ?: 0L
+                var offsetMillis = offsets[packageName] ?: 0L
+                if (rawMillis < previousRawMillis) {
+                    offsetMillis += previousRawMillis
+                }
+                offsets[packageName] = offsetMillis
+                lastUsage[packageName] = rawMillis
+                offsetMillis + rawMillis
+            }
+            val updated = state.copy(
+                usageDay = today,
+                usageOffsetsMillis = offsets,
+                lastUsageMillis = lastUsage
+            )
+            if (updated != state) {
+                cachedState = updated
+                context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString(KEY_STATE, encodeState(updated))
+                    .apply()
+            }
+            trackedUsage
         }
     }
 
@@ -104,9 +141,6 @@ object AppTimeLimitManager {
     }
 
     fun setLimit(context: Context, packageName: String, limitMinutes: Int?) {
-        check(!WebProtectionLockManager.isLocked(context, WebProtectionSetting.APP_TIME_LIMITS)) {
-            "Unlock daily app time limits with its recovery phrase before editing app limits."
-        }
         require(packageName != context.packageName) { "Fortress Vault cannot be limited by its own app timer." }
         if (limitMinutes != null) {
             require(limitMinutes in MIN_LIMIT_MINUTES..MAX_LIMIT_MINUTES) {
@@ -122,6 +156,10 @@ object AppTimeLimitManager {
         }
         val previous = synchronized(lock) {
             val previous = readState(context)
+            val isLocked = WebProtectionLockManager.isLocked(context, WebProtectionSetting.APP_TIME_LIMITS)
+            check(!isLocked || (limitMinutes != null && packageName !in previous.limits)) {
+                "While daily app time limits are locked, you can add an app but cannot edit or remove existing allowances."
+            }
             val updated = previous.limits.toMutableMap()
             if (limitMinutes == null) updated.remove(packageName)
             else updated[packageName] = limitMinutes
@@ -190,13 +228,36 @@ object AppTimeLimitManager {
                 isInstalled(context, packageName) == true &&
                 (usage[packageName] ?: 0L) >= limitMinutes * 60_000L
         }.keys
-        val toRelease = state.suspendedPackages - shouldSuspend
+        val now = android.os.SystemClock.elapsedRealtime()
+        val scanUntrackedSuspensions = lastUntrackedSuspensionCheckAt == 0L ||
+            now - lastUntrackedSuspensionCheckAt >= UNTRACKED_SUSPENSION_CHECK_INTERVAL_MS
+        val untrackedSuspensions = if (scanUntrackedSuspensions) {
+            lastUntrackedSuspensionCheckAt = now
+            state.limits.keys.filterTo(mutableSetOf()) { packageName ->
+                packageName !in shouldSuspend &&
+                    packageName !in VaultManager.blockedPackages(context) &&
+                    packageName !in ControlManager.newlyBlockedPackages(context) &&
+                    AppScheduleManager.isAllowedNow(context, packageName) &&
+                    isInstalled(context, packageName) == true &&
+                    try {
+                        context.packageManager.isPackageSuspended(packageName)
+                    } catch (error: Exception) {
+                        Log.e(TAG, "Could not check suspended state for $packageName", error)
+                        failures += "Could not verify suspended state for $packageName."
+                        false
+                    }
+            }
+        } else {
+            emptySet()
+        }
+        val toRelease = (state.suspendedPackages - shouldSuspend) + untrackedSuspensions
         val toSuspend = shouldSuspend - state.suspendedPackages
 
         val stillSuspended = state.suspendedPackages.toMutableSet()
         toRelease.forEach { packageName ->
             if (packageName in VaultManager.blockedPackages(context) ||
-                packageName in ControlManager.newlyBlockedPackages(context)
+                packageName in ControlManager.newlyBlockedPackages(context) ||
+                !AppScheduleManager.isAllowedNow(context, packageName)
             ) {
                 stillSuspended.remove(packageName)
             } else {
@@ -244,7 +305,11 @@ object AppTimeLimitManager {
                 Log.e(TAG, "Android refused to ${if (suspended) "suspend" else "resume"} $packageName")
                 false
             } else {
-                true
+                val confirmed = context.packageManager.isPackageSuspended(packageName) == suspended
+                if (!confirmed) {
+                    Log.e(TAG, "Android did not confirm that $packageName was ${if (suspended) "suspended" else "resumed"}")
+                }
+                confirmed
             }
         } catch (error: Exception) {
             Log.e(TAG, "Could not ${if (suspended) "suspend" else "resume"} $packageName", error)
@@ -288,35 +353,28 @@ object AppTimeLimitManager {
             cachedState?.let { return it }
             val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             val persistent = PersistentVaultStore.readAppTimeLimits(context)
-            val json = persistent ?: prefs.getString(KEY_STATE, null)
+            val localJson = prefs.getString(KEY_STATE, null)
+            val json = persistent ?: localJson
                 ?: return@synchronized State(false, emptyMap(), emptySet()).also { cachedState = it }
             try {
-                val root = JSONObject(json)
-                val limitsObject = root.optJSONObject("limits") ?: JSONObject()
-                val limits = buildMap {
-                    limitsObject.keys().forEach { packageName ->
-                        val minutes = limitsObject.getInt(packageName)
-                        require(packageName.isNotBlank()) { "Saved app time-limit package name is blank." }
-                        require(minutes in MIN_LIMIT_MINUTES..MAX_LIMIT_MINUTES) {
-                            "A saved daily app limit is outside the supported range."
-                        }
-                        put(packageName, minutes)
-                    }
+                val persistedState = decodeState(json)
+                val localState = if (persistent != null && localJson != null) {
+                    decodeState(localJson)
+                } else {
+                    null
                 }
-                val suspended = root.optJSONArray("suspendedPackages")?.let { array ->
-                    buildSet {
-                        for (index in 0 until array.length()) {
-                            val packageName = array.getString(index)
-                            require(packageName.isNotBlank()) { "Saved suspended app package name is blank." }
-                            add(packageName)
-                        }
-                    }
-                }.orEmpty()
-                val enabled = root.optBoolean("enabled", false)
-                require(!enabled || limits.isNotEmpty()) {
-                    "Enabled daily app limits have no saved app allowances."
+                val state = if (
+                    localState?.usageDay != null &&
+                    (persistedState.usageDay == null || localState.usageDay >= persistedState.usageDay)
+                ) {
+                    persistedState.copy(
+                        usageDay = localState.usageDay,
+                        usageOffsetsMillis = localState.usageOffsetsMillis,
+                        lastUsageMillis = localState.lastUsageMillis
+                    )
+                } else {
+                    persistedState
                 }
-                val state = State(enabled, limits, suspended)
                 if (persistent == null &&
                     context.getSystemService(DevicePolicyManager::class.java).isDeviceOwnerApp(context.packageName)
                 ) {
@@ -331,13 +389,7 @@ object AppTimeLimitManager {
     }
 
     private fun save(context: Context, state: State) {
-        val json = JSONObject().apply {
-            put("enabled", state.enabled)
-            put("limits", JSONObject().apply {
-                state.limits.forEach { (packageName, minutes) -> put(packageName, minutes) }
-            })
-            put("suspendedPackages", org.json.JSONArray(state.suspendedPackages.toList()))
-        }.toString()
+        val json = encodeState(state)
         synchronized(lock) {
             val dpm = context.getSystemService(DevicePolicyManager::class.java)
             if (dpm.isDeviceOwnerApp(context.packageName)) {
@@ -355,6 +407,69 @@ object AppTimeLimitManager {
                 cachedState = state
             }
         }
+    }
+
+    private fun encodeState(state: State): String =
+        JSONObject().apply {
+            put("enabled", state.enabled)
+            put("limits", JSONObject().apply {
+                state.limits.forEach { (packageName, minutes) -> put(packageName, minutes) }
+            })
+            put("suspendedPackages", org.json.JSONArray(state.suspendedPackages.toList()))
+            state.usageDay?.let { put("usageDay", it) }
+            put("usageOffsetsMillis", JSONObject().apply {
+                state.usageOffsetsMillis.forEach { (packageName, millis) -> put(packageName, millis) }
+            })
+            put("lastUsageMillis", JSONObject().apply {
+                state.lastUsageMillis.forEach { (packageName, millis) -> put(packageName, millis) }
+            })
+        }.toString()
+
+    private fun decodeState(json: String): State {
+        val root = JSONObject(json)
+        val limitsObject = root.optJSONObject("limits") ?: JSONObject()
+        val limits = buildMap {
+            limitsObject.keys().forEach { packageName ->
+                val minutes = limitsObject.getInt(packageName)
+                require(packageName.isNotBlank()) { "Saved app time-limit package name is blank." }
+                require(minutes in MIN_LIMIT_MINUTES..MAX_LIMIT_MINUTES) {
+                    "A saved daily app limit is outside the supported range."
+                }
+                put(packageName, minutes)
+            }
+        }
+        val suspended = root.optJSONArray("suspendedPackages")?.let { array ->
+            buildSet {
+                for (index in 0 until array.length()) {
+                    val packageName = array.getString(index)
+                    require(packageName.isNotBlank()) { "Saved suspended app package name is blank." }
+                    add(packageName)
+                }
+            }
+        }.orEmpty()
+        fun readUsageMap(key: String): Map<String, Long> {
+            val objectValue = root.optJSONObject(key) ?: JSONObject()
+            return buildMap {
+                objectValue.keys().forEach { packageName ->
+                    val millis = objectValue.getLong(packageName)
+                    require(packageName.isNotBlank()) { "Saved usage-tracking package name is blank." }
+                    require(millis >= 0L) { "Saved app usage time cannot be negative." }
+                    put(packageName, millis)
+                }
+            }
+        }
+        val enabled = root.optBoolean("enabled", false)
+        require(!enabled || limits.isNotEmpty()) {
+            "Enabled daily app limits have no saved app allowances."
+        }
+        return State(
+            enabled = enabled,
+            limits = limits,
+            suspendedPackages = suspended,
+            usageDay = root.optString("usageDay").takeIf { it.isNotBlank() },
+            usageOffsetsMillis = readUsageMap("usageOffsetsMillis"),
+            lastUsageMillis = readUsageMap("lastUsageMillis")
+        )
     }
 
     private fun saveSuspendedPackages(context: Context, packages: Set<String>) {

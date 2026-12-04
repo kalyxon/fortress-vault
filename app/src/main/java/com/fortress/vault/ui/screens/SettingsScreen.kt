@@ -357,9 +357,19 @@ private fun SettingsDetailScreen(section: SettingsSection, onBack: () -> Unit) {
         }
     }
 
-    LaunchedEffect(appLimits) {
+    LaunchedEffect(appLimits, section) {
         if (appLimits.isNotEmpty() && launchableApps.isEmpty()) {
             launchableApps = withContext(Dispatchers.IO) { loadLaunchableApps(context) }
+        }
+        var reconciliationFailure: String? = null
+        if (section == SettingsSection.APP_LIMITS && appLimits.isNotEmpty()) {
+            try {
+                withContext(Dispatchers.IO) {
+                    AppTimeLimitManager.enforce(context)
+                }
+            } catch (failure: Exception) {
+                reconciliationFailure = failure.message ?: "Could not reconcile daily app limits."
+            }
         }
         while (true) {
             if (usageAccessGranted) {
@@ -370,9 +380,10 @@ private fun SettingsDetailScreen(section: SettingsSection, onBack: () -> Unit) {
                     )
                 }
             }
-            appTimeError = withContext(Dispatchers.IO) {
+            appTimeError = reconciliationFailure ?: withContext(Dispatchers.IO) {
                 AppTimeLimitManager.enforcementError(context)
             }
+            reconciliationFailure = null
             delay(30_000)
         }
     }
@@ -1050,9 +1061,11 @@ private fun SettingsDetailScreen(section: SettingsSection, onBack: () -> Unit) {
                     ) {
                         Text("App allowances", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                         TextButton(
-                            enabled = !webProtectionBusy &&
-                                WebProtectionSetting.APP_TIME_LIMITS !in webLocks,
-                            onClick = { showAppPicker = true }
+                            enabled = isDeviceOwner && webLocksLoaded && !webProtectionBusy,
+                            onClick = {
+                                appPickerQuery = ""
+                                showAppPicker = true
+                            }
                         ) { Text("Add app") }
                     }
                     appLimits.forEach { limit ->
