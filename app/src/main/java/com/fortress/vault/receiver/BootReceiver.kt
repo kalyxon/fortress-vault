@@ -8,6 +8,7 @@ import com.fortress.vault.core.PackageFreezer
 import com.fortress.vault.core.PersistentVaultStore
 import com.fortress.vault.core.VaultManager
 import com.fortress.vault.core.ControlManager
+import com.fortress.vault.core.SentinelController
 import com.fortress.vault.core.WebProtectionManager
 import com.fortress.vault.core.WebProtectionLockManager
 import com.fortress.vault.core.AppTimeLimitManager
@@ -19,7 +20,23 @@ import kotlinx.coroutines.launch
 class BootReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action != Intent.ACTION_BOOT_COMPLETED) return
+        when (intent.action) {
+            Intent.ACTION_DATE_CHANGED, Intent.ACTION_TIMEZONE_CHANGED -> {
+                if (!AppTimeLimitManager.hasActiveWork(context)) return
+                val pendingResult = goAsync()
+                CoroutineScope(Dispatchers.IO).launch {
+                    try {
+                        AppTimeLimitManager.enforce(context)
+                        SentinelController.start(context)
+                    } finally {
+                        pendingResult.finish()
+                    }
+                }
+                return
+            }
+            Intent.ACTION_BOOT_COMPLETED -> Unit
+            else -> return
+        }
 
         WebProtectionLockManager.reconcileExpired(context)
         WebProtectionManager.apply(context, force = true)
@@ -34,7 +51,7 @@ class BootReceiver : BroadcastReceiver() {
         VaultManager.enforceDeviceOwnerRestrictions(context)
         PackageFreezer.freezeAll(context, seals.flatMap { it.packages }.toSet())
 
-        com.fortress.vault.core.SentinelController.start(context)
+        SentinelController.start(context)
 
         val pendingResult = goAsync()
         CoroutineScope(Dispatchers.Default).launch {
